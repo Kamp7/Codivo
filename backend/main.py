@@ -1,5 +1,6 @@
 import os
 import sys
+import tempfile
 from pathlib import Path
 from dotenv import load_dotenv
 
@@ -10,7 +11,7 @@ if str(ROOT_DIR) not in sys.path:
 
 load_dotenv(BACKEND_DIR / ".env")
 
-from fastapi import FastAPI, HTTPException, Depends
+from fastapi import FastAPI, HTTPException, Depends, UploadFile, File
 import uvicorn
 from database import get_db
 from models import UserCredentials, ProblemContext
@@ -18,6 +19,7 @@ from supabase import Client
 from fastapi.middleware.cors import CORSMiddleware
 from backend.agents.workflow import interview_app
 from langchain_core.messages import HumanMessage
+from groq import Groq
 
 app = FastAPI(title="AI Interviewer API")
 
@@ -28,6 +30,11 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# --- NEW: Initialize the Groq client ---
+# It will automatically pick up GROQ_API_KEY from your .env file
+groq_client = Groq()
+# ---------------------------------------
 
 # --- Temporary in-memory database for session state ---
 sessions_db = {}
@@ -135,6 +142,38 @@ async def chat_endpoint(user_message: str, session_id: str = "test_session_123")
     ai_response = result["messages"][-1].content
     
     return {"response": ai_response, "stage": result["current_stage"]}
+
+# ---  Audio Transcription Endpoint ---
+@app.post("/transcribe")
+async def transcribe_audio(file: UploadFile = File(...)):
+    """
+    Receives a raw audio blob from the frontend, 
+    saves it temporarily, and sends it to Groq Whisper for transcription.
+    """
+    try:
+        # Create a temporary file to hold the audio blob
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".webm") as temp_audio:
+            temp_audio.write(await file.read())
+            temp_filepath = temp_audio.name
+
+        # Send to Groq Whisper
+        with open(temp_filepath, "rb") as audio_file:
+            transcription = groq_client.audio.transcriptions.create(
+                file=(temp_filepath, audio_file.read()),
+                model="whisper-large-v3",
+                response_format="json",
+            )
+            
+        # Clean up the temp file
+        os.remove(temp_filepath)
+        
+        # Return the clean text
+        return {"text": transcription.text}
+
+    except Exception as e:
+        print(f"Transcription error: {e}")
+        raise HTTPException(status_code=500, detail="Failed to transcribe audio")
+# -----------------------------------------
 
 if __name__ == "__main__":
     uvicorn.run("main:app", host="127.0.0.1", port=8000, reload=True)
